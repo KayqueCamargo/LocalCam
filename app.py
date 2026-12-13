@@ -1,28 +1,41 @@
 #!/usr/bin/env python3
 """
 Tela de configuração + orquestrador do go2rtc, só com biblioteca padrão do Python.
-Roda com: py app.py
+Roda com: py app.py                   (abre o navegador quando estiver pronto)
+          py app.py --segundo-plano   (não abre nada; usado ao iniciar com o Windows)
 Abre http://localhost:8766/ para configurar as câmeras (Tapo e DVR JFL/Hikvision).
-Depois de salvar, o go2rtc sobe sozinho em http://localhost:1984/ com a grade de vídeo.
+Depois de salvar, a grade de vídeo fica em http://localhost:1984/ (e no celular/TV pelo IP do PC).
+O go2rtc escuta só neste computador; quem atende a rede é este programa (portas 1984 e 8443).
 """
-import sys
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-
+import ipaddress
 import json
 import platform
 import re
+import shutil
 import socket
+import ssl
 import subprocess
+import sys
 import threading
 import time
 import atexit
 import urllib.request
+import webbrowser
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+import onvif
 
 DIR = Path(__file__).resolve().parent
+
+if sys.stdout is None:  # pythonw (sem janela): o que seria impresso vai para o app.log
+    sys.stdout = sys.stderr = open(DIR / "app.log", "w", encoding="utf-8", buffering=1)
+else:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 YAML_PATH = DIR / "go2rtc.yaml"
 CAMERAS_PATH = DIR / "cameras.json"
 CAMERAS_JS_PATH = DIR / "web" / "cameras.generated.js"
@@ -30,9 +43,16 @@ BIN_DIR = DIR / "bin"
 GO2RTC_EXE = BIN_DIR / ("go2rtc.exe" if platform.system() == "Windows" else "go2rtc")
 
 PORTA_CONFIG = 8766
+PORTA_VIDEO = 1984   # grade de vídeo (HTTP)
+PORTA_HTTPS = 8443   # a mesma grade em HTTPS: o navegador do celular só libera o microfone assim
+PORTA_GO2RTC = 1985  # go2rtc, só para este computador
+CERT_PATH = BIN_DIR / "https.crt"
+CHAVE_PATH = BIN_DIR / "https.key"
 
 _go2rtc_proc = None
+_go2rtc_ip = None  # IP do PC quando o go2rtc subiu
 _lock = threading.Lock()
+_lock_dados = threading.Lock()
 
 
 # --------------------------------------------------------------------------
@@ -64,32 +84,64 @@ def senhas_atuais_do_yaml():
         cam_id, user, senha_cod = m.group(1), m.group(2), m.group(3)
         if cam_id.endswith("_leve"):
             continue
-        resultado[cam_id] = (user, unquote(senha_cod))
+        resultado[cam_id] = (unquote(user), unquote(senha_cod))
     return resultado
 
 
+def senhas_conta_do_yaml():
+    """{id: senha da conta Tapo} das câmeras com "segurar para falar" ligado."""
+    if not YAML_PATH.exists():
+        return {}
+    texto = YAML_PATH.read_text(encoding="utf-8")
+    return {m.group(1): unquote(m.group(2))
+            for m in re.finditer(r'^  (\w+)_fala:\n    - tapo://([^@\s]+)@', texto, re.MULTILINE)}
+
+
 def proximo_id(cams, tipo, canal=None):
-    if tipo == "dvr":
+    usados = {c["id"] for c in cams}
+    if tipo == "dvr" and f"dvr{canal}" not in usados:
         return f"dvr{canal}"
-    usados = {c["id"] for c in cams if c["tipo"] == "tapo"}
     n = 1
-    while f"tapo{n}" in usados:
+    while f"{tipo}{n}" in usados:
         n += 1
-    return f"tapo{n}"
+    return f"{tipo}{n}"
 
 
-def gerar_yaml(cams, senhas_por_id):
+def validar(dados):
+    """Confere o que veio do formulário. Devolve a mensagem de erro, ou None se estiver certo."""
+    if dados.get("tipo") not in ("tapo", "dvr"):
+        return "Tipo de câmera inválido."
+    if not str(dados.get("nome") or "").strip() or not str(dados.get("usuario") or "").strip():
+        return "Preencha nome e usuário."
+    try:
+        ip = ipaddress.ip_address(str(dados.get("ip")))
+    except ValueError:
+        return "IP inválido."
+    if ip.version != 4 or not ip.is_private:
+        return "Use o IP da câmera na rede local (ex: 192.168.1.50)."
+    if dados["tipo"] == "dvr" and dados.get("canal") not in range(1, 65):
+        return "Canal do DVR inválido."
+    if dados.get("id") and not re.fullmatch(r"\w+", str(dados["id"])):
+        return "Câmera inválida."
+    return None
+
+
+def gerar_yaml(cams, senhas_por_id, contas):
     linhas = []
     for c in cams:
         cid = c["id"]
         user, senha = senhas_por_id.get(cid, ("", ""))
-        senha_cod = quote(senha, safe="")
+        user, senha_cod = quote(user, safe=""), quote(senha, safe="")
         ip = c["ip"]
         if c["tipo"] == "tapo":
             linhas.append(f"  {cid}:")
             linhas.append(f"    - rtsp://{user}:{senha_cod}@{ip}:554/stream1")
             linhas.append(f"  {cid}_leve:")
             linhas.append(f"    - rtsp://{user}:{senha_cod}@{ip}:554/stream2")
+            if contas.get(cid):
+                # protocolo próprio da Tapo (o mesmo do app oficial): é o que leva a voz até a câmera
+                linhas.append(f"  {cid}_fala:")
+                linhas.append(f"    - tapo://{quote(contas[cid], safe='')}@{ip}")
         else:  # dvr
             canal = c.get("canal", 1)
             linhas.append(f"  {cid}:")
@@ -98,27 +150,39 @@ def gerar_yaml(cams, senhas_por_id):
             linhas.append(f"    - rtsp://{user}:{senha_cod}@{ip}:554/Streaming/Channels/{canal}02")
 
     corpo = "\n".join(linhas) if linhas else "  {}"
-    yaml = f"""api:
-  listen: ":1984"
+    # A API do go2rtc (/api/streams, /api/config...) entrega as senhas das câmeras a quem pedir:
+    # ela escuta só neste computador e só libera a página e o canal de vídeo (/api/ws). A rede
+    # fala com o app.py, que repassa. O WebRTC escuta só no IP da rede local: com ":porta" o
+    # go2rtc abre também em IPv6, onde o PC costuma ter endereço público, alcançável de fora.
+    ip = ip_local()
+    yaml = f"""app:
+  modules: [api, ws, http, rtsp, webrtc, mp4, mjpeg]
+
+api:
+  listen: "127.0.0.1:{PORTA_GO2RTC}"
   static_dir: web
+  allow_paths: ["/", "/api/ws"]
 
 rtsp:
-  listen: ":8554"
+  listen: ""
 
 streams:
 {corpo}
 
 webrtc:
-  listen: ":8555"
+  listen: "{ip}:8555"
+  ice_servers: []
 """
     YAML_PATH.write_text(yaml, encoding="utf-8")
 
 
-def gerar_viewer(cams):
+def gerar_viewer(cams, contas=None):
     """Escreve web/cameras.generated.js — nunca mexe no index.html (que fica genérico
     e vai pro Git). Este arquivo .js é ignorado pelo Git (guarda nomes/IDs reais)."""
+    contas = senhas_conta_do_yaml() if contas is None else contas
     itens = ",\n".join(
-        f'  {{ nome: {json.dumps(c["nome"], ensure_ascii=False)}, alta: "{c["id"]}", leve: "{c["id"]}_leve" }}'
+        f'  {{ id: "{c["id"]}", tipo: "{c["tipo"]}", nome: {json.dumps(c["nome"], ensure_ascii=False)}, '
+        f'alta: "{c["id"]}", leve: "{c["id"]}_leve", fala: {"true" if contas.get(c["id"]) else "false"} }}'
         for c in cams
     )
     conteudo = (
@@ -131,12 +195,20 @@ def gerar_viewer(cams):
 def aplicar(cams):
     """Grava yaml + viewer e (re)inicia o go2rtc."""
     senhas = senhas_atuais_do_yaml()
+    contas = senhas_conta_do_yaml()
     for c in cams:
+        if c.get("_senha_conta"):
+            contas[c["id"]] = c["_senha_conta"]
+        if c.pop("_sem_conta", None) or c["tipo"] != "tapo":
+            contas.pop(c["id"], None)
+        c.pop("_senha_conta", None)
         if c.get("_senha_nova"):
-            senhas[c["id"]] = (c["usuario"], c.pop("_senha_nova"))
+            senhas[c["id"]] = (c["usuario"], c["_senha_nova"])
+        elif c["id"] in senhas:  # trocou só o usuário: mantém a senha guardada
+            senhas[c["id"]] = (c["usuario"], senhas[c["id"]][1])
         c.pop("_senha_nova", None)
-    gerar_yaml(cams, senhas)
-    gerar_viewer(cams)
+    gerar_yaml(cams, senhas, contas)
+    gerar_viewer(cams, contas)
     reiniciar_go2rtc()
 
 
@@ -189,8 +261,67 @@ def garantir_go2rtc():
         return False
 
 
+def _amarrar_ao_app(proc):
+    """Windows: faz o go2rtc fechar junto com este programa, mesmo se ele for encerrado à força.
+    Sem isso sobra um go2rtc solto segurando a porta de vídeo."""
+    global _job
+    if platform.system() != "Windows":
+        return
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Basico(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("LimitFlags", w.DWORD),
+                    ("c", ctypes.c_size_t), ("d", ctypes.c_size_t), ("e", w.DWORD),
+                    ("f", ctypes.c_size_t), ("g", w.DWORD), ("h", w.DWORD)]
+
+    class Estendido(ctypes.Structure):
+        _fields_ = [("Basico", Basico), ("io", ctypes.c_uint64 * 6), ("mem", ctypes.c_size_t * 4)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype = w.HANDLE
+    k.CreateJobObjectW.argtypes = [ctypes.c_void_p, w.LPCWSTR]
+    k.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+    k.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+    if _job is None:
+        _job = k.CreateJobObjectW(None, None)
+        info = Estendido()
+        info.Basico.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        k.SetInformationJobObject(_job, 9, ctypes.byref(info), ctypes.sizeof(info))
+    k.AssignProcessToJobObject(_job, int(proc._handle))
+
+
+_job = None
+
+
+def vigiar_go2rtc():
+    """Roda sempre: sobe o go2rtc de novo se ele cair, ou se o IP do PC mudar (ao ligar o
+    computador, por exemplo, o programa pode abrir antes de a rede estar pronta). A cada
+    minuto também confere se alguma câmera mudou de IP."""
+    voltas = 3
+    while True:
+        time.sleep(10)
+        voltas += 1
+        if voltas % 6 == 0:
+            try:
+                conferir_ips()
+            except Exception as e:
+                print(f"conferir IPs: {e}")
+        try:
+            if not _go2rtc_proc:
+                continue
+            ip = ip_local()
+            caiu = _go2rtc_proc.poll() is not None
+            if caiu or (ip != _go2rtc_ip and ip != "127.0.0.1"):
+                print("go2rtc caiu, subindo de novo" if caiu else "rede mudou, reiniciando o go2rtc")
+                with _lock_dados:
+                    aplicar(carregar_cameras())  # regrava o yaml com o IP atual
+        except Exception as e:
+            print(f"vigia do go2rtc: {e}")
+
+
 def reiniciar_go2rtc():
-    global _go2rtc_proc
+    global _go2rtc_proc, _go2rtc_ip
     with _lock:
         if _go2rtc_proc and _go2rtc_proc.poll() is None:
             _go2rtc_proc.terminate()
@@ -202,13 +333,17 @@ def reiniciar_go2rtc():
             print("AVISO: go2rtc indisponível — não deu pra iniciar a grade de vídeo.")
             return
         if not CAMERAS_PATH.exists() or not carregar_cameras():
+            _go2rtc_proc = None
             return  # nada configurado ainda, não sobe à toa
+        _go2rtc_ip = ip_local()
         _go2rtc_proc = subprocess.Popen(
             [str(GO2RTC_EXE), "-config", str(YAML_PATH)],
             cwd=str(DIR),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        _amarrar_ao_app(_go2rtc_proc)
         print(f"go2rtc iniciado (PID {_go2rtc_proc.pid})")
 
 
@@ -238,6 +373,232 @@ def testar_porta(ip, porta=554, timeout=1.5):
             return True
     except Exception:
         return False
+
+
+# --------------------------------------------------------------------------
+# Correção automática de IP: cada câmera é reconhecida pelo endereço físico (MAC), que não
+# muda. Se o roteador der outro IP a ela, o programa acha e corrige sozinho.
+# --------------------------------------------------------------------------
+
+_RE_MAC = re.compile(r"\b([0-9a-fA-F]{1,2}(?:[-:][0-9a-fA-F]{1,2}){5})\b")
+_RE_IP = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+_ultima_busca = 0.0
+
+
+def tabela_arp():
+    """{ip: mac} dos aparelhos que este computador viu na rede há pouco."""
+    try:
+        if platform.system() != "Windows" and Path("/proc/net/arp").exists():
+            saida = Path("/proc/net/arp").read_text()
+        else:
+            saida = subprocess.run(
+                ["arp", "-a"] if platform.system() == "Windows" else ["arp", "-an"],
+                capture_output=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout.decode("ascii", "ignore")
+    except Exception:
+        return {}
+    tabela = {}
+    for linha in saida.splitlines():
+        ip, mac = _RE_IP.search(linha), _RE_MAC.search(linha)
+        if not (ip and mac):
+            continue
+        mac = ":".join(p.zfill(2) for p in re.split("[-:]", mac.group(1).lower()))
+        if mac not in ("ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00") and not mac.startswith("01:00:5e"):
+            tabela[ip.group(1)] = mac
+    return tabela
+
+
+def cutucar_rede():
+    """Manda um pacote vazio a cada endereço da rede local: o sistema precisa descobrir o MAC
+    de cada um para enviar, e com isso a tabela ARP fica completa."""
+    base = ip_local().rsplit(".", 1)[0]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        for n in range(1, 255):
+            try:
+                s.sendto(b"", (f"{base}.{n}", 9))
+            except OSError:
+                pass
+    time.sleep(3)
+
+
+def conferir_ips():
+    global _ultima_busca
+    with _lock_dados:
+        cams = carregar_cameras()
+        grupos = {}
+        for c in cams:
+            grupos.setdefault(c["ip"], []).append(c)  # canais do mesmo DVR dividem o IP
+        if not grupos:
+            return
+        with ThreadPoolExecutor(16) as pool:
+            responde = dict(zip(grupos, pool.map(testar_porta, grupos)))
+        arp = tabela_arp()
+        aprendeu, sumidos = False, {}
+        for ip, lista in grupos.items():
+            mac_agora = arp.get(ip) if responde[ip] else None
+            conhecido = next((c["mac"] for c in lista if c.get("mac")), None)
+            if not conhecido:
+                if mac_agora:
+                    for c in lista:
+                        c["mac"] = mac_agora
+                    aprendeu = True
+            elif not responde[ip] or mac_agora != conhecido:
+                sumidos[conhecido] = ip  # não responde, ou outro aparelho pegou o IP dela
+        mudou = False
+        if sumidos:
+            achados = {m: i for i, m in arp.items() if m in sumidos}
+            if len(achados) < len(sumidos) and time.monotonic() - _ultima_busca > 300:
+                _ultima_busca = time.monotonic()
+                cutucar_rede()
+                achados = {m: i for i, m in tabela_arp().items() if m in sumidos}
+            for mac, novo in achados.items():
+                antigo = sumidos[mac]
+                if novo != antigo and testar_porta(novo):
+                    for c in grupos[antigo]:
+                        c["ip"] = novo
+                    print(f"Câmera mudou de IP ({antigo} -> {novo}); corrigido sozinho.")
+                    mudou = True
+        if mudou:
+            salvar_cameras(cams)
+            aplicar(cams)
+        elif aprendeu:
+            salvar_cameras(cams)
+
+
+_estado_cache = (0.0, {})
+
+
+def estado_das_cameras():
+    """{id: está respondendo?}. Só testa quando alguém está com a grade aberta, e no máximo a
+    cada 10 s. Canais do mesmo DVR dividem um único teste."""
+    global _estado_cache
+    quando, estado = _estado_cache
+    cams = carregar_cameras()
+    if time.monotonic() - quando < 10 and set(estado) == {c["id"] for c in cams}:
+        return estado
+    ips = sorted({c["ip"] for c in cams})
+    with ThreadPoolExecutor(16) as pool:
+        vivos = dict(zip(ips, pool.map(testar_porta, ips)))
+    estado = {c["id"]: vivos[c["ip"]] for c in cams}
+    _estado_cache = (time.monotonic(), estado)
+    return estado
+
+
+# --------------------------------------------------------------------------
+# Controle de movimento (ONVIF)
+# --------------------------------------------------------------------------
+
+_paradas = {}  # {id da câmera: Timer que manda parar}
+_lock_paradas = threading.Lock()
+
+
+def camera_onvif(cid):
+    cam = next((c for c in carregar_cameras() if c["id"] == cid and c["tipo"] == "tapo"), None)
+    if not cam:
+        raise onvif.ErroOnvif("esta câmera não tem controle de movimento")
+    usuario, senha = senhas_atuais_do_yaml().get(cid, (cam["usuario"], ""))
+    return onvif.Camera(cam["ip"], usuario, senha)
+
+
+def _parar_sozinha(cam):
+    try:
+        cam.parar()
+    except onvif.ErroOnvif as e:
+        print(f"parar câmera: {e}")
+
+
+def comando_ptz(dados):
+    cid, acao = str(dados.get("id")), dados.get("acao")
+    cam = camera_onvif(cid)
+    if acao in ("mover", "parar"):
+        with _lock_paradas:
+            if cid in _paradas:
+                _paradas.pop(cid).cancel()
+            if acao == "mover":
+                # se o celular perder a rede com o botão apertado, a câmera para sozinha
+                _paradas[cid] = threading.Timer(1.5, _parar_sozinha, [cam])
+                _paradas[cid].daemon = True
+                _paradas[cid].start()
+    if acao == "mover":
+        x, y = (max(-1.0, min(1.0, float(dados.get(k, 0)))) for k in ("x", "y"))
+        cam.mover(x, y)
+    elif acao == "parar":
+        cam.parar()
+    elif acao == "ir":
+        cam.ir_para(str(dados["token"]))
+    elif acao == "salvar":
+        nome = str(dados.get("nome") or "").strip()[:30]
+        if not nome:
+            raise ValueError("dê um nome para a posição")
+        cam.salvar_posicao(nome)
+    elif acao == "apagar":
+        cam.apagar_posicao(str(dados["token"]))
+    else:
+        raise ValueError("comando desconhecido")
+    return cam.posicoes() if acao in ("salvar", "apagar") else None
+
+
+# --------------------------------------------------------------------------
+# HTTPS (certificado próprio, gerado uma vez com o openssl)
+# --------------------------------------------------------------------------
+
+def garantir_certificado():
+    if CERT_PATH.exists() and CHAVE_PATH.exists():
+        return True
+    candidatos = [shutil.which("openssl")]
+    if platform.system() == "Windows":  # o Git para Windows traz um openssl
+        candidatos += [r"C:\Program Files\Git\mingw64\bin\openssl.exe",
+                       r"C:\Program Files\Git\usr\bin\openssl.exe"]
+    openssl = next((c for c in candidatos if c and Path(c).exists()), None)
+    if not openssl:
+        print("openssl não encontrado: sem HTTPS, o microfone só funciona neste computador.")
+        return False
+    BIN_DIR.mkdir(exist_ok=True)
+    try:
+        subprocess.run(
+            [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
+             "-subj", "/CN=LocalCam", "-keyout", str(CHAVE_PATH), "-out", str(CERT_PATH)],
+            capture_output=True, timeout=60, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return True
+    except Exception as e:
+        print(f"Não deu pra gerar o certificado HTTPS: {e}")
+        return False
+
+
+# --------------------------------------------------------------------------
+# Iniciar junto com o Windows
+# --------------------------------------------------------------------------
+
+_CHAVE_INICIO = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def inicio_automatico():
+    """True/False, ou None quando o sistema não é Windows."""
+    if platform.system() != "Windows":
+        return None
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _CHAVE_INICIO) as k:
+            return str(Path(__file__).resolve()) in winreg.QueryValueEx(k, "LocalCam")[0]
+    except OSError:
+        return False
+
+
+def definir_inicio_automatico(ativo):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _CHAVE_INICIO, 0, winreg.KEY_SET_VALUE) as k:
+        if ativo:
+            pythonw = Path(sys.executable).with_name("pythonw.exe")
+            winreg.SetValueEx(k, "LocalCam", 0, winreg.REG_SZ,
+                              f'"{pythonw}" "{Path(__file__).resolve()}" --segundo-plano')
+        else:
+            try:
+                winreg.DeleteValue(k, "LocalCam")
+            except FileNotFoundError:
+                pass
 
 
 # --------------------------------------------------------------------------
@@ -333,6 +694,11 @@ PAGINA = """<!doctype html>
   button.perigo:hover { background: var(--vermelho-escuro); color: white; }
   .linha-botoes { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   #campoCanal { display: none; }
+  .em-linha { display: flex; align-items: center; gap: 8px; }
+  .em-linha input { width: auto; margin: 0; }
+  .inicio { display: flex; align-items: center; gap: 10px; margin: -8px 2px 22px; font-size: 14px; color: var(--texto); cursor: pointer; }
+  .inicio[hidden] { display: none; }
+  .inicio input { width: 18px; height: 18px; margin: 0; accent-color: var(--azul); }
   .ok { color: var(--verde); } .erro { color: var(--vermelho); }
   #msg { font-size: 13px; }
 </style>
@@ -346,6 +712,7 @@ PAGINA = """<!doctype html>
   </div>
 </div>
 <div class="status" id="status">Carregando...</div>
+<label class="inicio" id="linhaInicio" hidden><input type="checkbox" id="inicio"> Iniciar junto com o Windows, em segundo plano (sem precisar abrir nada)</label>
 
 <h2 class="titulo-secao">Câmeras cadastradas</h2>
 <div id="lista"></div>
@@ -371,7 +738,7 @@ PAGINA = """<!doctype html>
     </div>
     <div>
       <label>IP na rede local</label>
-      <input type="text" id="ip" placeholder="Ex: 192.168.10.110">
+      <input type="text" id="ip" placeholder="Ex: 192.168.1.50">
     </div>
     <div>
       <label>Usuário</label>
@@ -380,6 +747,11 @@ PAGINA = """<!doctype html>
     <div>
       <label>Senha <span class="dica" id="dicaSenha" style="display:none">(em branco mantém a atual)</span></label>
       <input type="password" id="senha" autocomplete="new-password">
+    </div>
+    <div class="campo-largo" id="campoConta">
+      <label>Senha da conta Tapo <span class="dica">(opcional, só para "segurar para falar": é a senha do login no app Tapo)</span> <span class="dica" id="dicaConta" style="display:none">· em branco mantém a atual</span></label>
+      <input type="password" id="senhaConta" autocomplete="new-password">
+      <label class="em-linha" id="linhaApagarConta" style="display:none"><input type="checkbox" id="apagarConta"> Apagar a senha da conta guardada (desliga o falar)</label>
     </div>
   </div>
   <div class="linha-botoes">
@@ -392,7 +764,12 @@ PAGINA = """<!doctype html>
 <script>
 const tipoSel = document.getElementById("tipo");
 const campoCanal = document.getElementById("campoCanal");
-tipoSel.addEventListener("change", () => campoCanal.style.display = tipoSel.value === "dvr" ? "block" : "none");
+const campoConta = document.getElementById("campoConta");
+function mostrarCamposDoTipo() {
+  campoCanal.style.display = tipoSel.value === "dvr" ? "block" : "none";
+  campoConta.style.display = tipoSel.value === "tapo" ? "block" : "none";
+}
+tipoSel.addEventListener("change", mostrarCamposDoTipo);
 
 let emArrasto = false;
 
@@ -423,7 +800,7 @@ async function carregarTudo() {
       <div class="info"><b></b><span></span></div>
       <div class="acoes"><button class="secundario" data-editar>Editar</button><button class="perigo" data-remover>Remover</button></div>`;
     div.querySelector("b").textContent = c.nome;
-    div.querySelector("span").textContent = (c.tipo === "dvr" ? `DVR canal ${c.canal} · ` : "Tapo · ") + c.ip;
+    div.querySelector(".info span").textContent = (c.tipo === "dvr" ? `DVR canal ${c.canal} · ` : "Tapo · ") + c.ip + (c.fala ? " · falar ligado" : "");
     div.querySelector("[data-editar]").onclick = () => editar(c);
     div.querySelector("[data-remover]").onclick = () => remover(c.id, c.nome);
 
@@ -464,15 +841,22 @@ async function carregarTudo() {
     ${status.go2rtc_rodando
       ? `<span class="separador">·</span><span>🖥️ Grade de vídeo: <a href="http://${status.ip_local}:${status.porta_video}/" target="_blank">http://${status.ip_local}:${status.porta_video}/</a></span>`
       : `<span class="separador">·</span><span>adicione uma câmera abaixo para iniciar</span>`}
-    <span class="linha-secundaria">Esta tela (acessível também pela TV/celular na mesma rede): <a href="http://${status.ip_local}:${status.porta_config}/">http://${status.ip_local}:${status.porta_config}/</a></span>`;
+    <span class="linha-secundaria">Abra esse endereço no celular ou na TV. Já esta tela de configuração só abre neste computador, por segurança.</span>
+    ${status.porta_https ? `<span class="linha-secundaria">Para falar pela câmera usando o celular: <a href="https://${status.ip_local}:${status.porta_https}/" target="_blank">https://${status.ip_local}:${status.porta_https}/</a> (na primeira vez o navegador avisa que o certificado não é confiável: é o do próprio LocalCam, pode continuar).</span>` : ""}`;
+  document.getElementById("linhaInicio").hidden = status.inicio_automatico === null;
+  document.getElementById("inicio").checked = !!status.inicio_automatico;
 }
 
 function editar(c) {
   document.getElementById("tituloForm").textContent = "Editando: " + c.nome;
   document.getElementById("id").value = c.id;
   document.getElementById("tipo").value = c.tipo;
-  campoCanal.style.display = c.tipo === "dvr" ? "block" : "none";
+  mostrarCamposDoTipo();
   document.getElementById("canal").value = c.canal || 1;
+  document.getElementById("senhaConta").value = "";
+  document.getElementById("apagarConta").checked = false;
+  document.getElementById("dicaConta").style.display = c.fala ? "inline" : "none";
+  document.getElementById("linhaApagarConta").style.display = c.fala ? "flex" : "none";
   document.getElementById("nome").value = c.nome;
   document.getElementById("ip").value = c.ip;
   document.getElementById("usuario").value = c.usuario;
@@ -488,7 +872,9 @@ document.getElementById("cancelar").onclick = () => {
   document.getElementById("tituloForm").textContent = "Adicionar câmera";
   document.getElementById("dicaSenha").style.display = "none";
   document.getElementById("cancelar").style.display = "none";
-  campoCanal.style.display = "none";
+  document.getElementById("dicaConta").style.display = "none";
+  document.getElementById("linhaApagarConta").style.display = "none";
+  mostrarCamposDoTipo();
 };
 
 async function remover(id, nome) {
@@ -507,6 +893,8 @@ document.getElementById("form").addEventListener("submit", async (e) => {
     ip: document.getElementById("ip").value.trim(),
     usuario: document.getElementById("usuario").value.trim(),
     senha: document.getElementById("senha").value,
+    senha_conta: document.getElementById("senhaConta").value,
+    apagar_conta: document.getElementById("apagarConta").checked,
   };
   const msg = document.getElementById("msg");
   if (!corpo.nome || !corpo.ip || !corpo.usuario) {
@@ -524,8 +912,14 @@ document.getElementById("form").addEventListener("submit", async (e) => {
     document.getElementById("cancelar").onclick();
     carregarTudo();
   } else {
-    msg.innerHTML = '<span class="erro">Erro ao salvar: ' + await r.text() + '</span>';
+    msg.innerHTML = '<span class="erro"></span>';
+    msg.firstChild.textContent = await r.text();
   }
+});
+
+document.getElementById("inicio").addEventListener("change", async (e) => {
+  await fetch("/api/inicio", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ativo: e.target.checked }) });
+  carregarTudo();
 });
 
 carregarTudo();
@@ -540,112 +934,345 @@ setInterval(carregarTudo, 5000);
 # Servidor HTTP
 # --------------------------------------------------------------------------
 
+def _nome_do_host(valor):
+    """'192.168.1.5:8766' -> '192.168.1.5'. Só aceita IP ou localhost: um site da internet que
+    aponte o próprio domínio para o seu PC (DNS rebinding) é barrado aqui."""
+    nome = urlsplit("//" + (valor or "")).hostname or ""
+    if nome == "localhost":
+        return nome
+    try:
+        ipaddress.ip_address(nome)
+        return nome
+    except ValueError:
+        return None
+
+
 class Handler(BaseHTTPRequestHandler):
+    timeout = 20
+
     def log_message(self, fmt, *args):
         pass  # silencioso
 
-    def _json(self, obj, codigo=200):
-        corpo = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(codigo)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(corpo)))
-        self.end_headers()
-        self.wfile.write(corpo)
-
-    def _texto(self, texto, codigo=200, tipo="text/html; charset=utf-8"):
-        corpo = texto.encode("utf-8")
+    def _responder(self, corpo, codigo, tipo):
         self.send_response(codigo)
         self.send_header("Content-Type", tipo)
         self.send_header("Content-Length", str(len(corpo)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        if self._origem_grade:
+            self.send_header("Access-Control-Allow-Origin", self._origem_grade)
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Vary", "Origin")
         self.end_headers()
         self.wfile.write(corpo)
 
+    def _json(self, obj, codigo=200):
+        self._responder(json.dumps(obj, ensure_ascii=False).encode("utf-8"), codigo,
+                        "application/json; charset=utf-8")
+
+    def _texto(self, texto, codigo=200, tipo="text/plain; charset=utf-8"):
+        self._responder(texto.encode("utf-8"), codigo, tipo)
+
+    def _liberado(self):
+        """Decide quem pode pedir o quê. /api/grade e /api/ptz servem à grade de vídeo (celular,
+        TV); todo o resto é configuração e só responde a este computador."""
+        self._origem_grade = None
+        host = _nome_do_host(self.headers.get("Host"))
+        origem = self.headers.get("Origin")
+        publico = urlsplit(self.path).path in ("/api/grade", "/api/ptz")
+        if host and origem:
+            if publico and origem == f"http://{host}:{PORTA_VIDEO}":
+                self._origem_grade = origem
+            elif origem != f"http://{host}:{PORTA_CONFIG}":
+                host = None
+        if not host:
+            self._texto("Acesso negado", 403)
+            return False
+        if not publico and self.client_address[0] not in ("127.0.0.1", ip_local()):
+            self._texto("A configuração só abre no computador onde o LocalCam está instalado.", 403)
+            return False
+        return True
+
+    def _corpo_json(self):
+        if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            raise ValueError("formato inválido")
+        tamanho = int(self.headers.get("Content-Length", 0))
+        if not 0 < tamanho <= 65536:
+            raise ValueError("tamanho inválido")
+        return json.loads(self.rfile.read(tamanho))
+
+    def do_OPTIONS(self):
+        if self._liberado():
+            self._texto("")
+
     def do_GET(self):
-        if self.path == "/" or self.path == "/index.html":
-            self._texto(PAGINA)
-        elif self.path == "/api/cameras":
-            cams = carregar_cameras()
-            pub = [{k: v for k, v in c.items() if k != "_senha_nova"} for c in cams]
-            self._json(pub)
-        elif self.path == "/api/status":
-            global _go2rtc_proc
-            rodando = bool(_go2rtc_proc and _go2rtc_proc.poll() is None)
+        if not self._liberado():
+            return
+        url = urlsplit(self.path)
+        if url.path in ("/", "/index.html"):
+            self._texto(PAGINA, tipo="text/html; charset=utf-8")
+        elif url.path == "/api/grade":
+            self._json({"cameras": estado_das_cameras(),
+                        "neste_pc": self.client_address[0] in ("127.0.0.1", ip_local()),
+                        "porta_https": PORTA_HTTPS if _https_ligado else None})
+        elif url.path == "/api/ptz":
+            try:
+                cid = parse_qs(url.query).get("id", [""])[0]
+                self._json({"posicoes": camera_onvif(cid).posicoes()})
+            except onvif.ErroOnvif as e:
+                self._json({"erro": str(e)}, 502)
+        elif url.path == "/api/cameras":
+            contas = senhas_conta_do_yaml()
+            self._json([dict(c, fala=c["id"] in contas) for c in carregar_cameras()])
+        elif url.path == "/api/status":
             self._json({
-                "go2rtc_rodando": rodando,
+                "go2rtc_rodando": bool(_go2rtc_proc and _go2rtc_proc.poll() is None),
                 "ip_local": ip_local(),
-                "porta_video": 1984,
-                "porta_config": PORTA_CONFIG,
+                "porta_video": PORTA_VIDEO,
+                "porta_https": PORTA_HTTPS if _https_ligado else None,
+                "inicio_automatico": inicio_automatico(),
             })
         else:
             self._texto("Não encontrado", 404)
 
     def do_POST(self):
-        if self.path == "/api/cameras":
-            tamanho = int(self.headers.get("Content-Length", 0))
-            dados = json.loads(self.rfile.read(tamanho))
-            cams = carregar_cameras()
-            cid = dados.get("id")
-            if not cid:
-                cid = proximo_id(cams, dados["tipo"], dados.get("canal"))
-            nova = {
-                "id": cid,
-                "tipo": dados["tipo"],
-                "nome": dados["nome"],
-                "ip": dados["ip"],
-                "usuario": dados["usuario"],
-            }
-            if dados["tipo"] == "dvr":
-                nova["canal"] = dados.get("canal", 1)
-            if dados.get("senha"):
-                nova["_senha_nova"] = dados["senha"]
-
-            indice = next((i for i, c in enumerate(cams) if c["id"] == cid), None)
-            if indice is not None:
-                cams[indice] = nova  # edição: mantém a posição na ordem
+        if not self._liberado():
+            return
+        try:
+            dados = self._corpo_json()
+            if self.path == "/api/ptz":
+                self._json({"ok": True, "posicoes": comando_ptz(dados)})
+            elif self.path == "/api/cameras":
+                erro = validar(dados)
+                if erro:
+                    self._texto(erro, 400)
+                    return
+                with _lock_dados:
+                    self._salvar_camera(dados)
+                self._json({"ok": True})
+            elif self.path == "/api/ordem":
+                with _lock_dados:
+                    cams = carregar_cameras()
+                    por_id = {c["id"]: c for c in cams}
+                    ordenadas = [por_id[cid] for cid in dados if cid in por_id]
+                    # qualquer câmera que não veio na lista (não deveria acontecer) fica no fim
+                    ordenadas += [c for c in cams if c["id"] not in dados]
+                    salvar_cameras(ordenadas)
+                    gerar_viewer(ordenadas)  # só reordena a tela, não mexe no go2rtc
+                self._json({"ok": True})
+            elif self.path == "/api/inicio" and inicio_automatico() is not None:
+                definir_inicio_automatico(bool(dados.get("ativo")))
+                self._json({"ok": True})
             else:
-                cams.append(nova)  # nova câmera: vai pro fim da lista
-            aplicar(cams)
-            salvar_cameras([{k: v for k, v in c.items() if k != "_senha_nova"} for c in cams])
-            self._json({"ok": True})
-        elif self.path == "/api/ordem":
-            tamanho = int(self.headers.get("Content-Length", 0))
-            ordem_ids = json.loads(self.rfile.read(tamanho))  # lista de ids na nova ordem
-            cams = carregar_cameras()
-            por_id = {c["id"]: c for c in cams}
-            cams_ordenadas = [por_id[cid] for cid in ordem_ids if cid in por_id]
-            # qualquer câmera que não veio na lista (não deveria acontecer) fica no fim
-            cams_ordenadas += [c for c in cams if c["id"] not in ordem_ids]
-            salvar_cameras(cams_ordenadas)
-            gerar_viewer(cams_ordenadas)  # só reordena a tela, não mexe no go2rtc
-            self._json({"ok": True})
+                self._texto("Não encontrado", 404)
+        except onvif.ErroOnvif as e:
+            self._json({"erro": str(e)}, 502)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self._json({"erro": "pedido inválido"}, 400)
+
+    def _salvar_camera(self, dados):
+        cams = carregar_cameras()
+        cid = dados.get("id") or proximo_id(cams, dados["tipo"], dados.get("canal"))
+        nova = {
+            "id": cid,
+            "tipo": dados["tipo"],
+            "nome": dados["nome"].strip(),
+            "ip": dados["ip"],
+            "usuario": dados["usuario"].strip(),
+        }
+        if dados["tipo"] == "dvr":
+            nova["canal"] = dados["canal"]
+        indice = next((i for i, c in enumerate(cams) if c["id"] == cid), None)
+        if indice is not None:
+            antiga = cams[indice]
+            if antiga.get("mac") and antiga["ip"] == nova["ip"]:
+                nova["mac"] = antiga["mac"]  # IP trocado à mão: o MAC é aprendido de novo
+            cams[indice] = nova  # edição: mantém a posição na ordem
         else:
-            self._texto("Não encontrado", 404)
+            cams.append(nova)  # nova câmera: vai pro fim da lista
+        salvar_cameras(cams)  # antes de aplicar: o go2rtc só sobe se houver câmera gravada
+        extra = {}
+        if dados.get("senha"):
+            extra["_senha_nova"] = dados["senha"]
+        if dados.get("senha_conta"):
+            extra["_senha_conta"] = str(dados["senha_conta"])
+        if dados.get("apagar_conta"):
+            extra["_sem_conta"] = True
+        cams = [dict(c, **extra) if c["id"] == cid else c for c in cams]
+        aplicar(cams)
 
     def do_DELETE(self):
+        if not self._liberado():
+            return
         m = re.match(r"^/api/cameras/(\w+)$", self.path)
         if m:
-            cid = m.group(1)
-            cams = [c for c in carregar_cameras() if c["id"] != cid]
-            salvar_cameras(cams)
-            aplicar(cams)
+            with _lock_dados:
+                cams = [c for c in carregar_cameras() if c["id"] != m.group(1)]
+                salvar_cameras(cams)
+                aplicar(cams)
             self._json({"ok": True})
         else:
             self._texto("Não encontrado", 404)
+
+
+class Ponte(Handler):
+    """Atende a grade de vídeo na rede (1984, e 8443 em HTTPS): responde /api/grade e /api/ptz e
+    repassa o resto ao go2rtc, que escuta só neste computador."""
+    https = False
+    _LOCAIS = ("/api/grade", "/api/ptz")
+
+    def setup(self):
+        if self.https:  # o aperto de mão TLS acontece aqui, fora da fila de conexões
+            self.request.settimeout(self.timeout)
+            self.request.do_handshake()
+        super().setup()
+
+    def _liberado(self):
+        self._origem_grade = None
+        host = self.headers.get("Host") or ""
+        origem = self.headers.get("Origin")
+        esquema = "https" if self.https else "http"
+        if not _nome_do_host(host) or (origem and origem != f"{esquema}://{host}"):
+            self._texto("Acesso negado", 403)
+            return False
+        return True
+
+    def do_GET(self):
+        if not self._liberado():
+            return
+        if urlsplit(self.path).path in self._LOCAIS:
+            super().do_GET()
+        else:
+            self._repassar()
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        if urlsplit(self.path).path == "/api/ptz":
+            super().do_POST()
+        elif self._liberado():
+            self._texto("Não encontrado", 404)
+
+    def do_OPTIONS(self):
+        if self._liberado():
+            self._texto("Não encontrado", 404)
+
+    do_DELETE = do_OPTIONS
+
+    def _repassar(self):
+        try:
+            alvo = socket.create_connection(("127.0.0.1", PORTA_GO2RTC), timeout=5)
+        except OSError:
+            self._texto("O vídeo ainda está iniciando. Tente de novo em alguns segundos.", 503)
+            return
+        websocket = "websocket" in (self.headers.get("Upgrade") or "").lower()
+        cabecalho = [self.requestline]
+        cabecalho += [f"{k}: {v}" for k, v in self.headers.items()
+                      if k.lower() not in ("content-length", "transfer-encoding")
+                      and (websocket or k.lower() not in ("connection", "keep-alive"))]
+        if not websocket:
+            cabecalho.append("Connection: close")
+        alvo.sendall(("\r\n".join(cabecalho) + "\r\n\r\n").encode("latin-1"))
+        self.close_connection = True
+        if websocket:  # conversa longa nos dois sentidos, pode ficar quieta por muito tempo
+            alvo.settimeout(None)
+            self.connection.settimeout(None)
+
+            def ida():
+                try:
+                    while dados := self.rfile.read1(65536):
+                        alvo.sendall(dados)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        alvo.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+            threading.Thread(target=ida, daemon=True).start()
+        else:
+            alvo.settimeout(30)
+        try:
+            while dados := alvo.recv(65536):
+                self.wfile.write(dados)
+        except OSError:
+            pass
+        finally:
+            alvo.close()
+
+
+class PonteSegura(Ponte):
+    https = True
+
+
+_https_ligado = False
+
+
+class Servidor(ThreadingHTTPServer):
+    daemon_threads = True
+    # No Windows, reaproveitar endereço deixaria duas cópias do programa abrirem a mesma porta
+    allow_reuse_address = platform.system() != "Windows"
+
+    def handle_error(self, request, client_address):
+        erro = sys.exc_info()[1]
+        if not isinstance(erro, (OSError, ssl.SSLError)):  # cliente que desistiu não é erro
+            super().handle_error(request, client_address)
+
+
+def subir(servidor):
+    threading.Thread(target=servidor.serve_forever, daemon=True).start()
+
+
+def abrir_navegador():
+    porta = PORTA_VIDEO if carregar_cameras() else PORTA_CONFIG
+    for _ in range(40):  # só abre quando a página já responde
+        if testar_porta("127.0.0.1", porta, 0.5):
+            break
+        time.sleep(0.25)
+    webbrowser.open(f"http://localhost:{porta}/")
 
 
 def main():
+    global _https_ligado
+    segundo_plano = "--segundo-plano" in sys.argv
+    try:
+        servidor = Servidor(("0.0.0.0", PORTA_CONFIG), Handler)
+    except OSError:
+        print(f"O LocalCam já está rodando (ou outro programa usa a porta {PORTA_CONFIG}).")
+        if not segundo_plano:
+            abrir_navegador()
+        return
+    try:
+        subir(Servidor(("0.0.0.0", PORTA_VIDEO), Ponte))  # só IPv4, de propósito
+    except OSError as e:
+        print(f"Porta {PORTA_VIDEO} ocupada, a grade de vídeo não vai abrir: {e}")
+    if garantir_certificado():
+        try:
+            seguro = Servidor(("0.0.0.0", PORTA_HTTPS), PonteSegura)
+            contexto = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            contexto.load_cert_chain(CERT_PATH, CHAVE_PATH)
+            seguro.socket = contexto.wrap_socket(seguro.socket, server_side=True,
+                                                 do_handshake_on_connect=False)
+            subir(seguro)
+            _https_ligado = True
+        except (OSError, ssl.SSLError) as e:
+            print(f"HTTPS indisponível: {e}")
     garantir_go2rtc()
     cams_salvas = carregar_cameras()
     if cams_salvas:
         aplicar(cams_salvas)  # regera cameras.generated.js + go2rtc.yaml e sobe o go2rtc
-    ip = ip_local()
+    threading.Thread(target=vigiar_go2rtc, daemon=True).start()
     print("")
-    print("=== Configurar câmeras ===")
-    print(f"Nesta máquina:  http://localhost:{PORTA_CONFIG}/")
-    print(f"Na rede (TV/celular também acessa a config se quiser): http://{ip}:{PORTA_CONFIG}/")
+    print("=== LocalCam ===")
+    print(f"Ver as câmeras:  http://localhost:{PORTA_VIDEO}/")
+    print(f"No celular e TV: http://{ip_local()}:{PORTA_VIDEO}/")
+    if _https_ligado:
+        print(f"Para falar pelo celular: https://{ip_local()}:{PORTA_HTTPS}/")
+    print(f"Configurar:      http://localhost:{PORTA_CONFIG}/ (só neste computador)")
     print("Ctrl+C para encerrar (derruba o go2rtc junto).")
     print("")
-    servidor = ThreadingHTTPServer(("0.0.0.0", PORTA_CONFIG), Handler)
+    if not segundo_plano:
+        threading.Thread(target=abrir_navegador, daemon=True).start()
     try:
         servidor.serve_forever()
     except KeyboardInterrupt:

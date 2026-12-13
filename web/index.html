@@ -2,55 +2,135 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0c10">
 <title>Câmeras</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232d7dfb'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%23fff'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%230a0c10'/%3E%3C/svg%3E">
 <style>
-  :root { color-scheme: dark; }
+  :root {
+    color-scheme: dark;
+    --fundo: #0a0c10; --cartao: #12161e; --borda: #222936; --texto: #eef1f5; --fraco: #8d97a8;
+    --azul: #4d94ff; --verde: #3fcf6b; --vermelho: #ff6b62; --vidro: rgba(10,12,16,.62);
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; background: #0b0d10; color: #e8eaed; font-family: system-ui, sans-serif; }
-  header { padding: 14px 20px; display: flex; justify-content: space-between; align-items: center; }
-  h1 { margin: 0; font-size: 20px; font-weight: 600; }
-  header a { color: #9aa4b2; font-size: 13px; text-decoration: none; }
-  header a:hover { color: #4da3ff; }
-  header .direita { display: flex; align-items: center; gap: 14px; }
-  #colunas { background: #1c2128; color: #e8eaed; border: 1px solid #30363d; border-radius: 7px; padding: 6px 8px; font-size: 13px; }
-  #grade { display: grid; gap: 10px; padding: 0 10px 10px; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
-  body.cheio #grade { grid-template-columns: 1fr !important; padding: 0; }
-  .cam { position: relative; background: #000; border-radius: 10px; overflow: hidden; aspect-ratio: 16/9; border: 2px solid transparent; }
-  .cam:focus-within, .cam:hover { border-color: #4da3ff; outline: none; }
-  .cam video-stream, .cam video { width: 100%; height: 100%; display: block; }
-  .nome { position: absolute; left: 10px; top: 8px; padding: 3px 10px; border-radius: 6px; background: rgba(0,0,0,.55); font-size: 15px; z-index: 2; pointer-events: none; }
-  .expandir, .som { position: absolute; z-index: 2; width: 34px; height: 34px; border-radius: 8px; border: none; background: rgba(0,0,0,.55); color: #fff; font-size: 17px; cursor: pointer; display: flex; align-items: center; justify-content: center; }
-  .expandir { right: 8px; top: 8px; }
-  .som { right: 8px; bottom: 8px; }
-  .expandir:hover, .som:hover { background: rgba(0,0,0,.8); }
-  .cam .mode { display: none; }
-  body.cheio .cam { display: none; border-radius: 0; height: calc(100vh - 56px); aspect-ratio: auto; }
-  body.cheio .cam.ativa { display: block; }
-  button { background: #1c2128; color: inherit; border: 1px solid #30363d; border-radius: 8px; padding: 8px 14px; font-size: 15px; cursor: pointer; }
-  .vazio { padding: 60px 20px; text-align: center; color: #9aa4b2; }
-  .vazio a { color: #4da3ff; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--fundo); color: var(--texto); font-family: "Segoe UI", system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; }
+  svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; display: block; }
+  button, select, input { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--azul); outline-offset: 2px; }
+
+  header { padding: 14px 18px; display: flex; align-items: center; gap: 12px; min-height: 64px; }
+  h1 { margin: 0; font-size: 19px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #resumo { color: var(--fraco); font-size: 13px; white-space: nowrap; }
+  .espaco { flex: 1; }
+  .controle { display: inline-flex; align-items: center; gap: 8px; height: 38px; padding: 0 12px; background: var(--cartao); border: 1px solid var(--borda); border-radius: 10px; font-size: 14px; text-decoration: none; color: var(--texto); }
+  .controle:hover { border-color: #3a4457; }
+  select.controle { padding-right: 6px; }
+  [hidden] { display: none !important; }
+
+  #grade { display: grid; gap: 12px; padding: 0 14px 14px; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); }
+  .cam { position: relative; background: #05070a; border: 1px solid var(--borda); border-radius: 14px; overflow: hidden; aspect-ratio: 16/9; cursor: pointer; }
+  .cam:hover { border-color: #3a4457; }
+  .cam video-stream { position: absolute; inset: 0; }
+  .cam video { object-fit: contain; }
+  .cam .info { display: none !important; } /* textos técnicos do player */
+  .nome { position: absolute; left: 12px; top: 12px; z-index: 3; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 99px; background: var(--vidro); font-size: 14px; font-weight: 600; pointer-events: none; }
+  .ponto { width: 8px; height: 8px; border-radius: 50%; background: #6b7484; }
+  .cam.vivo .ponto { background: var(--verde); }
+  .cam.sem-sinal .ponto { background: var(--vermelho); }
+  .botoes { position: absolute; right: 10px; bottom: 10px; z-index: 3; display: flex; gap: 8px; }
+  .redondo { width: 40px; height: 40px; border-radius: 50%; border: 0; background: var(--vidro); display: grid; place-items: center; }
+  .redondo:hover { background: rgba(10,12,16,.9); }
+  .redondo.ligado { background: var(--azul); color: #04122b; }
+
+  .aviso { position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; padding: 20px; background: #0d1118; color: var(--fraco); font-size: 13.5px; }
+  .aviso b { color: var(--texto); font-size: 15px; font-weight: 600; }
+  .aviso svg { width: 30px; height: 30px; margin-bottom: 4px; }
+  .giro { width: 26px; height: 26px; border: 3px solid #27303f; border-top-color: var(--azul); border-radius: 50%; animation: giro 1s linear infinite; margin-bottom: 6px; }
+  @keyframes giro { to { transform: rotate(360deg); } }
+  .cam.vivo .aviso, .cam.carregando .so-sem-sinal, .cam.sem-sinal .so-carregando { display: none; }
+  .so-carregando, .so-sem-sinal { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+
+  body.cheio .so-grade { display: none !important; }
+  body.cheio #grade { flex: 1; min-height: 0; display: block; padding: 0 14px 14px; }
+  body.cheio .cam { display: none; }
+  body.cheio .cam.ativa { display: block; width: 100%; height: 100%; aspect-ratio: auto; cursor: default; }
+  body.cheio .expandir, body.cheio .nome span:last-child { display: none; }
+
+  #painel { position: fixed; right: 28px; bottom: 84px; z-index: 5; width: 216px; padding: 16px; border-radius: 18px; background: rgba(18,22,30,.86); border: 1px solid var(--borda); }
+  .direcional { position: relative; width: 168px; height: 168px; margin: 0 auto; border-radius: 50%; background: #1b2230; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .direcional button { position: absolute; width: 56px; height: 56px; border: 0; border-radius: 50%; background: transparent; display: grid; place-items: center; touch-action: none; -webkit-touch-callout: none; }
+  .direcional button:hover { background: #283246; }
+  .direcional button.apertado { background: var(--azul); color: #04122b; }
+  .direcional svg { width: 26px; height: 26px; pointer-events: none; }
+  [data-x="0"][data-y="1"] { left: 56px; top: 2px; } [data-x="0"][data-y="-1"] { left: 56px; bottom: 2px; }
+  [data-x="-1"] { left: 2px; top: 56px; } [data-x="1"] { right: 2px; top: 56px; }
+  #painel h2 { margin: 16px 0 8px; font-size: 13px; font-weight: 600; color: var(--fraco); }
+  #posicoes { display: flex; flex-direction: column; gap: 6px; max-height: 150px; overflow: auto; }
+  .posicao { display: flex; background: #1b2230; border-radius: 10px; overflow: hidden; flex-shrink: 0; }
+  .posicao button { border: 0; background: transparent; padding: 9px 12px; text-align: left; font-size: 14px; }
+  .posicao button:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .posicao button:hover { background: #283246; }
+  .posicao .apagar { color: var(--fraco); }
+  .posicao .apagar.confirmar { color: var(--vermelho); font-weight: 600; }
+  #novaPosicao { display: flex; gap: 6px; margin-top: 8px; }
+  #novaPosicao input { flex: 1; min-width: 0; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--borda); background: var(--fundo); font-size: 14px; }
+  #novaPosicao button { border: 0; border-radius: 10px; padding: 8px 12px; background: var(--azul); color: #04122b; font-weight: 600; font-size: 14px; }
+  #falar { width: 100%; display: flex; align-items: center; justify-content: center; gap: 10px; padding: 14px; border: 0; border-radius: 14px; background: #1b2230; font-size: 15px; font-weight: 600; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  #falar:hover { background: #283246; }
+  #falar.conectando { background: #2a3550; }
+  #falar.falando { background: var(--vermelho); color: #2b0603; animation: pulso 1.4s ease-in-out infinite; }
+  #falar svg { pointer-events: none; }
+  #falar:not([hidden]) + #ptz { margin-top: 16px; }
+  @keyframes pulso { 50% { box-shadow: 0 0 0 8px rgba(255,107,98,.25); } }
+  #erroPtz { margin: 8px 0 0; color: var(--vermelho); font-size: 13px; }
+  .vazio { padding: 60px 20px; text-align: center; color: var(--fraco); }
+  .vazio a { color: var(--azul); }
+
+  @media (max-width: 700px) {
+    header { padding: 10px 14px; }
+    #grade { gap: 10px; padding: 0 10px 10px; }
+    #rotuloColunas, #linkConfig span { display: none; }
+    body.cheio .cam.ativa { height: auto; aspect-ratio: 16/9; }
+    body.cheio #grade { flex: none; padding: 0 10px; }
+    #painel { position: static; width: auto; margin: 12px 10px; }
+  }
+  @media (prefers-reduced-motion: reduce) { .giro { animation-duration: 3s; } }
 </style>
 </head>
 <body>
 <header>
+  <button class="controle" id="voltar" hidden><svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>Voltar</button>
   <h1 id="titulo">Câmeras</h1>
-  <div class="direita">
-    <label>Colunas:
-      <select id="colunas">
-        <option value="auto">Automático</option>
-        <option value="1">1</option>
-        <option value="2">2</option>
-        <option value="3">3</option>
-        <option value="4">4</option>
-        <option value="5">5</option>
-      </select>
-    </label>
-    <a href="javascript:void(0)" id="linkConfig" target="_blank">⚙ Configurar câmeras</a>
-  </div>
-  <button id="voltar" hidden>← Voltar</button>
+  <span id="resumo" class="so-grade"></span>
+  <span class="espaco"></span>
+  <label class="so-grade"><span id="rotuloColunas" style="color:var(--fraco);font-size:13px">Colunas </span>
+    <select id="colunas" class="controle" aria-label="Número de colunas">
+      <option value="auto">Automático</option>
+      <option>1</option><option>2</option><option>3</option><option>4</option><option>5</option>
+    </select>
+  </label>
+  <button class="controle" id="telaCheia" title="Tela cheia" aria-label="Tela cheia"><svg viewBox="0 0 24 24"><path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"/></svg></button>
+  <a class="controle so-grade" id="linkConfig" href="#" target="_blank" hidden><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg><span>Configurar</span></a>
 </header>
-<div id="grade"></div>
+<main id="grade"></main>
+
+<aside id="painel" aria-label="Controle da câmera" hidden>
+  <button id="falar" hidden><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/></svg><span>Segure para falar</span></button>
+  <div id="ptz" hidden>
+  <div class="direcional">
+    <button data-x="0" data-y="1" aria-label="Mover para cima"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+    <button data-x="-1" data-y="0" aria-label="Mover para a esquerda"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+    <button data-x="1" data-y="0" aria-label="Mover para a direita"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+    <button data-x="0" data-y="-1" aria-label="Mover para baixo"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+  </div>
+  <h2>Posições salvas</h2>
+  <div id="posicoes"></div>
+  <form id="novaPosicao"><input maxlength="30" placeholder="Ex: Porta" aria-label="Nome da posição atual"><button>Salvar</button></form>
+  </div>
+  <p id="erroPtz" role="alert" hidden></p>
+</aside>
 
 <script src="video-stream.js" type="module"></script>
 <script type="module">
@@ -59,103 +139,329 @@
 // existir o "molde" e a câmera só conecta depois de um clique.
 import { CAMERAS } from "./cameras.generated.js";
 
-// aponta "Configurar câmeras" para a mesma máquina, na porta da tela de configuração
-document.getElementById("linkConfig").href = `http://${location.hostname}:8766/`;
+const $ = (id) => document.getElementById(id);
+const API = ""; // mesma origem: a página e a API respondem pelo mesmo endereço
+const grade = $("grade"), painel = $("painel");
 
-const grade = document.getElementById("grade");
-const voltar = document.getElementById("voltar");
+// a configuração só responde no próprio computador; nos outros aparelhos o botão nem aparece
+$("linkConfig").href = "http://localhost:8766/";
 
-// Número de colunas da grade — lembrado por aparelho (TV, celular, PC têm telas
-// diferentes, cada um guarda sua própria preferência no próprio navegador).
-const colunasSel = document.getElementById("colunas");
-function aplicarColunas(valor) {
-  grade.style.gridTemplateColumns = valor === "auto" ? "" : `repeat(${valor}, 1fr)`;
-}
-let colunasSalvas = "auto";
-try { colunasSalvas = localStorage.getItem("localcam_colunas") || "auto"; } catch (e) {}
-colunasSel.value = colunasSalvas;
-aplicarColunas(colunasSalvas);
-colunasSel.addEventListener("change", () => {
-  aplicarColunas(colunasSel.value);
-  try { localStorage.setItem("localcam_colunas", colunasSel.value); } catch (e) {}
+const SOM_OFF = '<svg viewBox="0 0 24 24"><path d="M11 5L6 9H3v6h3l5 4zM22 9l-6 6M16 9l6 6"/></svg>';
+const SOM_ON = '<svg viewBox="0 0 24 24"><path d="M11 5L6 9H3v6h3l5 4zM15.5 8.5a5 5 0 010 7M18.5 5.5a9 9 0 010 13"/></svg>';
+
+// Número de colunas — lembrado por aparelho
+function aplicarColunas(v) { grade.style.gridTemplateColumns = v === "auto" ? "" : `repeat(${v}, 1fr)`; }
+try { $("colunas").value = localStorage.getItem("localcam_colunas") || "auto"; } catch (e) {}
+aplicarColunas($("colunas").value);
+$("colunas").addEventListener("change", () => {
+  aplicarColunas($("colunas").value);
+  try { localStorage.setItem("localcam_colunas", $("colunas").value); } catch (e) {}
 });
 
-function montar(cam, cheio) {
-  const v = document.createElement("video-stream");
-  v.src = new URL("api/ws?src=" + (cheio ? cam.alta : cam.leve), location.href);
-  return v;
-}
+const cartoes = new Map(); // id -> { cam, box, v, respondendo }
+let ativa = null;
 
-// Desliga os controles nativos do <video> e liga o nosso botão de som. Sem isso, o
-// controle nativo de volume (que no mobile pode cair bem em cima do nosso botão de
-// expandir) rouba o toque antes de chegar na gente — e o desmudo nunca "pega".
-function ligarSom(box, v) {
-  const botao = box.querySelector(".som");
-  const atualizar = () => {
-    const mudo = !v.video || v.video.muted;
-    botao.textContent = mudo ? "🔇" : "🔊";
-  };
-  if (v.video) {
-    v.video.controls = false;
-  } else {
-    // o <video> interno só existe depois que o elemento conecta no DOM (oninit roda
-    // no connectedCallback); se ainda não existir aqui, tenta de novo logo em seguida.
-    requestAnimationFrame(() => ligarSom(box, v));
-    return;
-  }
-  botao.onclick = (e) => {
+function montar(item, cheio) {
+  item.v?.remove();
+  const v = document.createElement("video-stream");
+  v.pcConfig = { ...v.pcConfig, iceServers: [] }; // só rede local: não consulta servidor externo
+  v.src = new URL("api/ws?src=" + (cheio ? item.cam.alta : item.cam.leve), location.href);
+  item.box.prepend(v);
+  item.v = v;
+  // Sem os controles nativos: no celular o volume nativo cai em cima dos nossos botões
+  v.video.controls = false;
+  v.video.muted = true;
+  const som = item.box.querySelector(".som");
+  const pintar = () => { som.innerHTML = v.video.muted ? SOM_OFF : SOM_ON; som.classList.toggle("ligado", !v.video.muted); };
+  som.onclick = (e) => {
     e.stopPropagation();
     v.video.muted = !v.video.muted;
     if (!v.video.muted) v.video.play().catch(() => {});
-    atualizar();
+    pintar();
   };
-  atualizar();
+  pintar();
+  item.tempo = -1; item.parado = 0;
+  situacao(item);
 }
 
-if (CAMERAS.length === 0) {
-  grade.innerHTML = `<div class="vazio">Nenhuma câmera configurada ainda.<br>
-    Abra a <a href="javascript:void(0)" onclick="document.getElementById('linkConfig').click()">tela de configuração</a> para adicionar.</div>`;
+// "vivo" quando o vídeo está de fato andando; "sem sinal" quando a câmera não responde
+function situacao(item) {
+  const t = item.v.video.currentTime;
+  item.parado = t > 0 && t !== item.tempo ? 0 : item.parado + 1;
+  item.tempo = t;
+  const vivo = t > 0 && item.parado < 8;
+  const sem = !vivo && item.respondendo === false;
+  item.box.classList.toggle("vivo", vivo);
+  item.box.classList.toggle("sem-sinal", sem);
+  item.box.classList.toggle("carregando", !vivo && !sem);
 }
 
-CAMERAS.forEach((cam) => {
-  const box = document.createElement("div");
-  box.className = "cam";
+for (const cam of CAMERAS) {
+  const box = document.createElement("section");
+  box.className = "cam carregando";
   box.tabIndex = 0;
-  box.innerHTML = `<div class="nome"></div>
-    <button class="expandir" title="Tela cheia">⛶</button>
-    <button class="som" title="Ligar/desligar som">🔇</button>`;
-  box.querySelector(".nome").textContent = cam.nome;
-  const v0 = montar(cam, false);
-  box.appendChild(v0);
-  ligarSom(box, v0);
-  const abrir = () => {
-    document.body.classList.add("cheio");
-    box.classList.add("ativa");
-    box.querySelector("video-stream").remove();
-    const v = montar(cam, true);
-    box.appendChild(v);
-    ligarSom(box, v);
-    voltar.hidden = false;
-  };
-  box.querySelector(".expandir").addEventListener("click", (e) => { e.stopPropagation(); abrir(); });
-  box.addEventListener("keydown", (e) => { if (e.key === "Enter") abrir(); });
-  box._fechar = () => {
-    box.classList.remove("ativa");
-    box.querySelector("video-stream").remove();
-    const v = montar(cam, false);
-    box.appendChild(v);
-    ligarSom(box, v);
-  };
+  box.innerHTML = `
+    <div class="aviso">
+      <div class="so-carregando"><div class="giro"></div>Conectando</div>
+      <div class="so-sem-sinal"><svg viewBox="0 0 24 24"><path d="M3 3l18 18M16 16H4a1 1 0 01-1-1V8a1 1 0 011-1h3m4 0h4a1 1 0 011 1v3l5-3v8"/></svg><b>Sem sinal</b><span class="dica"></span></div>
+    </div>
+    <div class="nome"><span class="ponto"></span><span></span></div>
+    <div class="botoes">
+      <button class="redondo som" title="Ligar ou desligar o som" aria-label="Ligar ou desligar o som"></button>
+      <button class="redondo expandir" title="Ampliar" aria-label="Ampliar"><svg viewBox="0 0 24 24"><path d="M15 3h6v6M21 3l-7 7M9 21H3v-6M3 21l7-7"/></svg></button>
+    </div>`;
+  box.querySelector(".nome span:last-child").textContent = cam.nome;
+  box.querySelector(".dica").textContent = cam.tipo === "dvr"
+    ? "O DVR não responde. Veja se está ligado e na rede."
+    : "A câmera não responde. Veja se está na tomada e no Wi-Fi.";
+  const item = { cam, box, respondendo: null };
+  cartoes.set(cam.id, item);
   grade.appendChild(box);
+  montar(item, false);
+  box.addEventListener("click", () => abrir(item));
+  box.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target === box) abrir(item); });
+}
+
+if (!CAMERAS.length) {
+  grade.innerHTML = '<div class="vazio">Nenhuma câmera cadastrada ainda. Cadastre no computador onde o LocalCam está instalado.</div>';
+}
+
+let portaHttps = null;
+async function consultarEstado() {
+  if (document.hidden) return;
+  try {
+    const { cameras, neste_pc, porta_https } = await (await fetch(API + "/api/grade")).json();
+    portaHttps = porta_https;
+    $("linkConfig").hidden = !neste_pc;
+    for (const [id, item] of cartoes) item.respondendo = cameras[id] ?? null;
+  } catch (e) {}
+}
+setInterval(() => {
+  let vivas = 0;
+  for (const item of cartoes.values()) { situacao(item); vivas += item.box.classList.contains("vivo"); }
+  $("resumo").textContent = CAMERAS.length ? `${vivas} de ${CAMERAS.length} no ar` : "";
+}, 1000);
+consultarEstado();
+setInterval(consultarEstado, 12000);
+
+// ---- câmera ampliada ----
+function abrir(item) {
+  if (ativa) return;
+  ativa = item;
+  document.body.classList.add("cheio");
+  item.box.classList.add("ativa");
+  $("titulo").textContent = item.cam.nome;
+  $("voltar").hidden = false;
+  montar(item, true);
+  $("ptz").hidden = true;
+  $("falar").hidden = !item.cam.fala;
+  painel.hidden = !item.cam.fala;
+  mostrarErro("");
+  if (item.cam.tipo === "tapo") carregarControle(item);
+}
+function sair() {
+  if (!ativa) return;
+  soltar();
+  pararFala();
+  const item = ativa;
+  ativa = null;
+  document.body.classList.remove("cheio");
+  item.box.classList.remove("ativa");
+  $("titulo").textContent = "Câmeras";
+  $("voltar").hidden = true;
+  painel.hidden = true;
+  montar(item, false);
+}
+$("voltar").addEventListener("click", sair);
+$("telaCheia").addEventListener("click", () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen?.().catch(() => {});
 });
 
-function sair() {
-  document.body.classList.remove("cheio");
-  voltar.hidden = true;
-  document.querySelectorAll(".cam.ativa").forEach((b) => b._fechar());
+// ---- controle de movimento ----
+function mostrarErro(texto) { $("erroPtz").textContent = texto || ""; $("erroPtz").hidden = !texto; }
+
+async function comando(acao, extra = {}) {
+  const id = ativa?.cam.id;
+  if (!id) return;
+  try {
+    const r = await fetch(API + "/api/ptz", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, acao, ...extra }) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.erro);
+    mostrarErro("");
+    if (d.posicoes && ativa?.cam.id === id) listarPosicoes(d.posicoes);
+    return true;
+  } catch (e) {
+    mostrarErro("Não deu certo: " + (e.message || "sem resposta") + ".");
+  }
 }
-voltar.addEventListener("click", sair);
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" || e.key === "Backspace") sair(); });
+
+async function carregarControle(item) {
+  mostrarErro("");
+  try {
+    const r = await fetch(`${API}/api/ptz?id=${item.cam.id}`);
+    if (!r.ok || ativa !== item) return; // modelo sem movimento ou câmera fora do ar
+    listarPosicoes((await r.json()).posicoes);
+    $("ptz").hidden = false;
+    painel.hidden = false;
+  } catch (e) {}
+}
+
+function listarPosicoes(posicoes) {
+  const lista = $("posicoes");
+  lista.replaceChildren(...posicoes.map((p) => {
+    const div = document.createElement("div");
+    div.className = "posicao";
+    const ir = document.createElement("button");
+    ir.textContent = p.nome;
+    ir.onclick = () => comando("ir", { token: p.token });
+    const apagar = document.createElement("button");
+    apagar.className = "apagar";
+    apagar.textContent = "✕";
+    apagar.setAttribute("aria-label", `Apagar posição ${p.nome}`);
+    apagar.onclick = () => {
+      if (apagar.classList.contains("confirmar")) return comando("apagar", { token: p.token });
+      apagar.classList.add("confirmar");
+      apagar.textContent = "Apagar?";
+      setTimeout(() => { apagar.classList.remove("confirmar"); apagar.textContent = "✕"; }, 3000);
+    };
+    div.append(ir, apagar);
+    return div;
+  }));
+}
+$("novaPosicao").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const campo = e.target.querySelector("input");
+  const nome = campo.value.trim();
+  if (!nome) return campo.focus();
+  if (await comando("salvar", { nome })) campo.value = "";
+});
+
+// Segurar move, soltar para. O comando é renovado enquanto o botão está apertado; se parar de
+// chegar (celular perdeu a rede), o servidor manda a câmera parar sozinho.
+// Os comandos vão em fila: o "parar" nunca chega antes do "mover" que ele encerra.
+let botaoApertado = null, fila = Promise.resolve();
+function apertar(botao) {
+  if (botaoApertado === botao) return;
+  soltar();
+  botaoApertado = botao;
+  botao.classList.add("apertado");
+  const mover = () => {
+    fila = fila.then(async () => {
+      if (botaoApertado !== botao) return;
+      await comando("mover", { x: botao.dataset.x * 0.5, y: botao.dataset.y * 0.5 });
+      setTimeout(() => { if (botaoApertado === botao) mover(); }, 600);
+    });
+  };
+  mover();
+}
+function soltar() {
+  if (!botaoApertado) return;
+  botaoApertado.classList.remove("apertado");
+  botaoApertado = null;
+  const id = ativa?.cam.id;
+  fila = fila.then(() => fetch(API + "/api/ptz", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, acao: "parar" }) }).catch(() => {}));
+}
+const direcoes = [...document.querySelectorAll(".direcional button")];
+for (const b of direcoes) {
+  b.addEventListener("pointerdown", (e) => { e.preventDefault(); b.setPointerCapture(e.pointerId); apertar(b); });
+  for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) b.addEventListener(ev, soltar);
+  b.addEventListener("contextmenu", (e) => e.preventDefault());
+}
+window.addEventListener("blur", soltar);
+document.addEventListener("visibilitychange", () => { if (document.hidden) { soltar(); pararFala(); } else consultarEstado(); });
+
+// ---- segurar para falar (Tapo) ----
+// Segurar fala enquanto o dedo estiver no botão; um toque rápido deixa ligado até tocar de novo.
+const botaoFalar = $("falar");
+let fala = null, falaInicio = 0, falaTravada = false, ignorarSoltar = false;
+
+function estadoFala(estado) {
+  botaoFalar.classList.toggle("conectando", estado === "conectando");
+  botaoFalar.classList.toggle("falando", estado === "falando");
+  botaoFalar.querySelector("span").textContent =
+    estado === "conectando" ? "Conectando…" :
+    estado === "falando" ? (falaTravada ? "Falando · toque para parar" : "Falando…") : "Segure para falar";
+}
+
+async function iniciarFala() {
+  if (fala || !ativa?.cam.fala) return;
+  if (!window.isSecureContext || !navigator.mediaDevices) {
+    mostrarErro(portaHttps
+      ? `Para falar por este aparelho, abra https://${location.hostname}:${portaHttps}/ (na primeira vez, aceite o aviso do certificado).`
+      : "O navegador só libera o microfone em página segura.");
+    return;
+  }
+  const cam = ativa.cam;
+  const sessao = { el: null };
+  fala = sessao;
+  estadoFala("conectando");
+  mostrarErro("");
+  try {
+    // pede o microfone antes: assim a pergunta de permissão e os erros aparecem aqui
+    (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach((t) => t.stop());
+  } catch (e) {
+    if (fala === sessao) { fala = null; estadoFala(""); }
+    mostrarErro("O microfone não foi liberado neste navegador.");
+    return;
+  }
+  if (fala !== sessao) return; // soltou antes de liberar
+  const el = document.createElement("video-stream");
+  el.mode = "webrtc";
+  el.media = "microphone";
+  el.background = true;
+  el.hidden = true;
+  document.body.append(el);
+  el.pcConfig = { ...el.pcConfig, iceServers: [] };
+  el.src = new URL("api/ws?src=" + cam.id + "_fala", location.href);
+  sessao.el = el;
+  const inicio = Date.now();
+  const vigia = setInterval(() => {
+    if (fala !== sessao) return clearInterval(vigia);
+    const conexao = el.pc?.connectionState;
+    const erro = el.querySelector(".status")?.innerText;
+    if (conexao === "connected") { clearInterval(vigia); estadoFala("falando"); }
+    else if (erro || conexao === "failed" || Date.now() - inicio > 10000) {
+      clearInterval(vigia);
+      pararFala();
+      mostrarErro("A câmera não aceitou o áudio. Confira a senha da conta Tapo na configuração.");
+    }
+  }, 200);
+}
+
+function pararFala() {
+  if (!fala) return;
+  const { el } = fala;
+  fala = null;
+  falaTravada = false;
+  if (el) { el.ondisconnect(); el.remove(); }
+  estadoFala("");
+}
+
+botaoFalar.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  botaoFalar.setPointerCapture(e.pointerId);
+  if (fala && falaTravada) { ignorarSoltar = true; pararFala(); return; }
+  falaInicio = Date.now();
+  iniciarFala();
+});
+botaoFalar.addEventListener("pointerup", () => {
+  if (ignorarSoltar) { ignorarSoltar = false; return; }
+  if (!fala) return;
+  if (Date.now() - falaInicio > 500) pararFala();
+  else { falaTravada = true; estadoFala(fala.el?.pc?.connectionState === "connected" ? "falando" : "conectando"); }
+});
+botaoFalar.addEventListener("pointercancel", () => { if (!falaTravada) pararFala(); });
+botaoFalar.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// Teclado do PC e controle remoto da TV: setas movem, Esc/Voltar sai
+const SETAS = { ArrowUp: 0, ArrowLeft: 1, ArrowRight: 2, ArrowDown: 3 };
+document.addEventListener("keydown", (e) => {
+  if (e.target.matches("input, select")) return;
+  if (e.key === "Escape" || e.key === "Backspace") return sair();
+  if (e.key in SETAS && !painel.hidden) { e.preventDefault(); apertar(direcoes[SETAS[e.key]]); }
+});
+document.addEventListener("keyup", (e) => { if (e.key in SETAS) soltar(); });
 </script>
 </body>
 </html>

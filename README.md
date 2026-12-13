@@ -15,6 +15,17 @@ própria central de câmeras, local, grátis e sem travar.
   pra reordenar. Sem editar arquivo nenhum.
 - Uma **grade de vídeo** ao vivo, baixa latência (WebRTC), que abre em qualquer
   navegador da sua rede — inclusive o da Smart TV.
+- **Controle de movimento** nas Tapo que giram (C200 e similares): amplie a câmera e use as
+  setas na tela, no teclado ou no controle da TV. Dá pra salvar até 8 posições e voltar a
+  elas com um toque.
+- **Segurar para falar** nas Tapo (experimental, ainda não testado com câmera de verdade): a sua voz sai pelo alto-falante da câmera. Precisa da senha
+  da conta Tapo (a do login no app) cadastrada na tela de configuração. No PC funciona direto;
+  no celular, abra o endereço `https://IP-DO-PC:8443/` (o navegador só libera o microfone em
+  página segura; na primeira vez ele avisa sobre o certificado, que é do próprio LocalCam).
+- **IP que muda sozinho não quebra nada**: cada câmera é reconhecida pelo endereço físico
+  (MAC). Se o roteador der outro IP a ela, o LocalCam encontra e corrige em até 1 minuto.
+- **Inicia junto com o Windows**, em segundo plano, se você marcar a opção na tela de
+  configuração.
 - Zero dependência pra instalar: só **Python** (já vem no Windows 11/macOS recentes, ou
   é uma instalação de 2 minutos) — nenhuma biblioteca externa. O
   [go2rtc](https://github.com/AlexxIT/go2rtc) (o motor que converte RTSP pra WebRTC) é
@@ -38,7 +49,8 @@ cd LocalCam
 python app.py
 ```
 
-Isso abre `http://localhost:8766/` — a tela de configuração. Na primeira vez que
+Na primeira vez isso abre `http://localhost:8766/`, a tela de configuração; depois que houver
+câmera cadastrada, abre direto a grade de vídeo. Na primeira vez que
 precisar, o script baixa o `go2rtc` sozinho (± 20 MB, só acontece uma vez).
 
 No Windows, dá pra também só dar **dois cliques em `Iniciar.bat`**.
@@ -68,14 +80,15 @@ configuração já monta isso sozinha, só peça o número do canal.
 ## Como funciona por dentro
 
 ```
-app.py (porta 8766)          go2rtc.exe (portas 1984/8554/8555)
-  tela de configuração   -->   grade de vídeo (WebRTC/HLS/MJPEG)
-  escreve go2rtc.yaml     ->   lê o yaml, conecta via RTSP nas câmeras
-  (sobe/reinicia o go2rtc automaticamente a cada mudança)
+app.py                                   go2rtc.exe
+  8766  tela de configuração (só no PC)     1985  API e página, só neste PC
+  1984  grade de vídeo (HTTP)   ---------->        (o app.py repassa a página e o vídeo)
+  8443  grade de vídeo (HTTPS)  ---------->  8555  WebRTC, direto com o navegador
+  escreve go2rtc.yaml, sobe e reinicia o go2rtc a cada mudança
 ```
 
-- `app.py` — único arquivo Python (biblioteca padrão, sem dependência), serve a tela de
-  config e orquestra o processo do go2rtc.
+- `app.py`: serve a tela de config e orquestra o processo do go2rtc (só biblioteca padrão).
+- `onvif.py`: cliente ONVIF mínimo, usado pra mover as câmeras Tapo.
 - `go2rtc.yaml`, `cameras.json`, `web/cameras.generated.js` — gerados automaticamente a
   partir do que você cadastra na tela. **Nunca vão pro Git** (dados pessoais: IP, nome
   dos cômodos, credenciais).
@@ -84,11 +97,19 @@ app.py (porta 8766)          go2rtc.exe (portas 1984/8554/8555)
 
 ## Segurança e privacidade
 
-- **Isso é uma ferramenta pra rede local.** Não exponha as portas (`1984`, `8554`,
+- **Isso é uma ferramenta pra rede local.** Não exponha as portas (`1984`, `8443`,
   `8555`, `8766`) na internet nem configure redirecionamento de porta (*port forwarding*)
   no roteador — quem tiver a senha RTSP enxergaria suas câmeras de fora de casa.
 - As senhas das câmeras ficam **só no seu `go2rtc.yaml` local**, nunca em texto plano em
   nenhum outro lugar, nunca enviadas a servidor nenhum.
+- A tela de configuração **só abre no computador** onde o LocalCam roda. Celular e TV só
+  alcançam a grade de vídeo e o controle de movimento.
+- A API do go2rtc (que devolve as senhas das câmeras a quem pedir) só escuta no próprio
+  computador, e o servidor RTSP dele fica desligado. Na rede, só a página e o canal de vídeo
+  respondem.
+- A senha da conta Tapo, se você cadastrar, fica só no `go2rtc.yaml` local, como as outras.
+- **Quem está no seu Wi-Fi vê as câmeras sem senha.** Não passe a senha do Wi-Fi principal
+  pra visita: use a rede de convidados do roteador.
 - Se quiser acesso remoto de verdade (fora de casa), use VPN até a sua rede (WireGuard,
   Tailscale) — não abra porta.
 
@@ -96,6 +117,8 @@ app.py (porta 8766)          go2rtc.exe (portas 1984/8554/8555)
 
 - **Vídeo preto / não conecta:** confira usuário e senha. Pra DVR, confirme o número do
   canal — alguns modelos usam `1`, `2`, `3`... outros já numeram diferente.
+- **"Sem sinal":** a câmera ou o DVR não responde no IP cadastrado. Veja se está ligado e na
+  rede; se o roteador trocou o IP, atualize na tela de configuração (e reserve o IP no roteador).
 - **Sem áudio:** todo navegador silencia vídeo em autoplay por padrão (política do
   próprio navegador, não é bug). Clique no ícone de volume dentro do vídeo pra desmutar.
 - **"Porta em uso" ao iniciar:** algum outro programa já está usando a porta 8766 ou
@@ -107,8 +130,11 @@ app.py (porta 8766)          go2rtc.exe (portas 1984/8554/8555)
 
 ## Testado com
 
-- TP-Link Tapo C200
-- DVR JFL (linha com firmware baseado em Hikvision) — 4 canais
+- TP-Link Tapo C200 (vídeo, movimento e posições salvas)
+- DVR JFL DHD-3604 (firmware baseado em Hikvision), 4 canais
+
+Canais de DVR configurados em H.265 podem não abrir em alguns navegadores, celulares e TVs. Se
+acontecer, troque o vídeo leve (substream) do DVR para H.264 no menu de codificação dele.
 
 Deve funcionar com qualquer câmera/DVR que exponha RTSP, incluindo outros modelos Tapo e
 a maioria dos gravadores Hikvision/Dahua e seus rebrands (Intelbras, JFL etc.) — se você
